@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>Edytor metadanych EPUB</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; --bg:#f6f6f7; --card:#fff; --fg:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --acc:#0071e3; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1c1c1e; --card:#2c2c2e; --fg:#f5f5f7; --muted:#98989d; --line:#48484a; --acc:#0a84ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:32px 16px; background:var(--bg); color:var(--fg); font:15px/1.4 -apple-system, "Helvetica Neue", Arial, sans-serif; }
+  main { max-width:620px; margin:0 auto; }
+  h1 { font-size:22px; margin:0 0 16px; }
+  #drop { border:2px dashed var(--line); border-radius:14px; padding:40px 16px; text-align:center; color:var(--muted); background:var(--card); cursor:pointer; }
+  #drop.over { border-color:var(--acc); color:var(--acc); }
+  #editor { display:none; margin-top:20px; background:var(--card); border-radius:14px; padding:20px; }
+  #fname { font-weight:600; margin-bottom:12px; word-break:break-all; }
+  label { display:block; margin:12px 0 4px; color:var(--muted); font-size:13px; }
+  input, textarea { width:100%; padding:9px 10px; font:inherit; color:var(--fg); background:transparent; border:1px solid var(--line); border-radius:8px; }
+  textarea { min-height:110px; resize:vertical; }
+  button { margin-top:20px; padding:10px 22px; font:inherit; font-weight:600; color:#fff; background:var(--acc); border:0; border-radius:8px; cursor:pointer; }
+  #msg { margin-top:12px; font-size:14px; }
+  .err { color:#d70015; } .ok { color:#248a3d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Edytor metadanych EPUB</h1>
+  <div id="drop">Przeciągnij tutaj plik .epub<br>albo kliknij, żeby go wybrać</div>
+  <input type="file" id="file" accept=".epub" hidden>
+
+  <div id="editor">
+    <div id="fname"></div>
+    <div id="fields"></div>
+    <button id="save">Zapisz</button>
+    <div id="msg"></div>
+  </div>
+</main>
+
+<script>
+const FIELDS = [
+  ["title","Tytuł"], ["creator","Autor"], ["language","Język (np. pl, en)"],
+  ["publisher","Wydawca"], ["date","Data (np. 2020 albo 2020-05-17)"], ["description","Opis"]
+];
+
+let entries = [], opfEntry = null, opfText = "", prefix = "dc", originals = {}, srcName = "";
+
+const u16 = (d,o) => d.getUint16(o,true), u32 = (d,o) => d.getUint32(o,true);
+
+const crcTable = (() => { const t = new Uint32Array(256);
+  for (let n=0;n<256;n++){ let c=n; for(let k=0;k<8;k++) c = c&1 ? 0xEDB88320^(c>>>1) : c>>>1; t[n]=c>>>0; } return t; })();
+function crc32(b){ let c=0xFFFFFFFF; for(let i=0;i<b.length;i++) c = crcTable[(c^b[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; }
+
+async function inflate(bytes){
+  const s = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+async function readEntry(en){
+  if (en.method === 0) return en.data;
+  if (en.method === 8) return inflate(en.data);
+  throw new Error("Nieobsługiwana kompresja w pliku EPUB.");
+}
+
+function parseZip(buf){
+  const d = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let e = -1;
+  for (let i=buf.length-22; i>=Math.max(0,buf.length-65557); i--) if (u32(d,i)===0x06054b50){ e=i; break; }
+  if (e<0) throw new Error("To nie wygląda na plik EPUB (ZIP).");
+  const count = u16(d,e+10); let p = u32(d,e+16);
+  const out = [];
+  for (let i=0;i<count;i++){
+    if (u32(d,p)!==0x02014b50) throw new Error("Uszkodzony plik ZIP.");
+    const en = { flags:u16(d,p+8), method:u16(d,p+10), time:u16(d,p+12), date:u16(d,p+14),
+                 crc:u32(d,p+16), csize:u32(d,p+20), usize:u32(d,p+24) };
+    const n=u16(d,p+28), x=u16(d,p+30), c=u16(d,p+32), lho=u32(d,p+42);
+    en.nameBytes = buf.slice(p+46, p+46+n);
+    en.name = new TextDecoder().decode(en.nameBytes);
+    const s = lho + 30 + u16(d,lho+26) + u16(d,lho+28);
+    en.data = buf.slice(s, s+en.csize);
+    out.push(en); p += 46+n+x+c;
+  }
+  return out;
+}
+
+function buildZip(list){
+  const sorted = [...list].sort((a,b) => (b.name==="mimetype") - (a.name==="mimetype"));
+  const parts = [], central = []; let off = 0;
+  for (const en of sorted){
+    const n = en.nameBytes.length, fl = en.flags & ~8;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0,0x04034b50,true); h.setUint16(4,20,true); h.setUint16(6,fl,true); h.setUint16(8,en.method,true);
+    h.setUint16(10,en.time,true); h.setUint16(12,en.date,true); h.setUint32(14,en.crc,true);
+    h.setUint32(18,en.csize,true); h.setUint32(22,en.usize,true); h.setUint16(26,n,true); h.setUint16(28,0,true);
+    parts.push(new Uint8Array(h.buffer), en.nameBytes, en.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0,0x02014b50,true); c.setUint16(4,20,true); c.setUint16(6,20,true); c.setUint16(8,fl,true);
+    c.setUint16(10,en.method,true); c.setUint16(12,en.time,true); c.setUint16(14,en.date,true);
+    c.setUint32(16,en.crc,true); c.setUint32(20,en.csize,true); c.setUint32(24,en.usize,true);
+    c.setUint16(28,n,true); c.setUint32(42,off,true);
+    central.push(new Uint8Array(c.buffer), en.nameBytes);
+    off += 30 + n + en.csize;
+  }
+  const cdSize = central.reduce((s,a)=>s+a.length,0);
+  const eo = new DataView(new ArrayBuffer(22));
+  eo.setUint32(0,0x06054b50,true); eo.setUint16(8,sorted.length,true); eo.setUint16(10,sorted.length,true);
+  eo.setUint32(12,cdSize,true); eo.setUint32(16,off,true);
+  return new Blob([...parts, ...central, new Uint8Array(eo.buffer)], { type:"application/epub+zip" });
+}
+
+const unescapeXml = s => { const t = document.createElement("textarea"); t.innerHTML = s; return t.value; };
+const escapeXml = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const tagRe = (p,t) => new RegExp(`(<${p}:${t}\\b[^>]*>)([\\s\\S]*?)(</${p}:${t}>)`);
+
+function getField(tag){ const m = opfText.match(tagRe(prefix,tag)); return m ? unescapeXml(m[2].trim()) : ""; }
+function setField(tag, value){
+  const esc = escapeXml(value), re = tagRe(prefix,tag);
+  if (re.test(opfText)) opfText = opfText.replace(re, (m,a,b,c) => a+esc+c);
+  else opfText = opfText.replace(/<\/(\w+:)?metadata>/, m => `  <${prefix}:${tag}>${esc}</${prefix}:${tag}>\n${m}`);
+}
+
+// ---- Seria i numer w serii ----
+// Zapisujemy w obu popularnych formatach: calibre:series (Calibre, Kobo, większość czytników)
+// oraz belongs-to-collection (EPUB 3, Apple Books).
+const metaTags = () => [...opfText.matchAll(/<meta\b[^>]*?(?:\/>|>[\s\S]*?<\/meta>)/g)].map(m => m[0]);
+const attr = (t, n) => { const m = t.match(new RegExp("\\s" + n + "\\s*=\\s*[\"']([^\"']*)[\"']")); return m ? unescapeXml(m[1]) : ""; };
+const metaText = t => unescapeXml(t.replace(/^<meta\b[^>]*>/, "").replace(/<\/meta>$/, "").trim());
+const escAttr = s => escapeXml(s).replace(/"/g, "&quot;");
+
+function getSeries(){
+  let s = "", i = "";
+  for (const t of metaTags()){
+    const n = attr(t, "name");
+    if (n === "calibre:series") s = attr(t, "content");
+    if (n === "calibre:series_index") i = attr(t, "content");
+  }
+  if (!s){
+    for (const t of metaTags()){
+      if (attr(t, "property") !== "belongs-to-collection") continue;
+      s = metaText(t);
+      const id = attr(t, "id");
+      for (const u of metaTags())
+        if (id && attr(u, "refines") === "#" + id && attr(u, "property") === "group-position") i = metaText(u);
+      break;
+    }
+  }
+  return { s, i };
+}
+
+function setSeries(series, index){
+  // usuń stare wpisy
+  for (const t of metaTags()){
+    const n = attr(t, "name");
+    if (n === "calibre:series" || n === "calibre:series_index") opfText = opfText.split(t).join("");
+  }
+  for (const t of metaTags()){
+    if (attr(t, "property") !== "belongs-to-collection") continue;
+    const id = attr(t, "id");
+    const refs = id ? metaTags().filter(u => attr(u, "refines") === "#" + id) : [];
+    const ct = refs.find(u => attr(u, "property") === "collection-type");
+    if (ct && metaText(ct) !== "series") continue;
+    for (const x of [t, ...refs]) opfText = opfText.split(x).join("");
+  }
+  if (!series) return;
+  const isEpub3 = /<package\b[^>]*\bversion\s*=\s*["']3/.test(opfText);
+  let block = `    <meta name="calibre:series" content="${escAttr(series)}"/>\n`;
+  if (index) block += `    <meta name="calibre:series_index" content="${escAttr(index)}"/>\n`;
+  if (isEpub3){
+    block += `    <meta property="belongs-to-collection" id="series-id">${escapeXml(series)}</meta>\n`;
+    block += `    <meta refines="#series-id" property="collection-type">series</meta>\n`;
+    if (index) block += `    <meta refines="#series-id" property="group-position">${escapeXml(index)}</meta>\n`;
+  }
+  opfText = opfText.replace(/<\/(\w+:)?metadata>/, m => block + m);
+}
+
+const $ = id => document.getElementById(id);
+function msg(text, cls){ const m=$("msg"); m.textContent=text; m.className=cls||""; }
+
+async function loadFile(file){
+  try {
+    msg("");
+    const buf = new Uint8Array(await file.arrayBuffer());
+    entries = parseZip(buf);
+    const cont = entries.find(e => e.name==="META-INF/container.xml");
+    if (!cont) throw new Error("Brak META-INF/container.xml – to nie jest poprawny EPUB.");
+    const cx = new TextDecoder().decode(await readEntry(cont));
+    const path = (cx.match(/full-path="([^"]+)"/)||[])[1];
+    opfEntry = entries.find(e => e.name===path);
+    if (!opfEntry) throw new Error("Nie znaleziono pliku OPF.");
+    opfText = new TextDecoder("utf-8").decode(await readEntry(opfEntry));
+    prefix = (opfText.match(/xmlns:(\w+)="http:\/\/purl\.org\/dc\/elements\/1\.1\/"/)||[])[1] || "dc";
+    srcName = file.name;
+
+    $("fname").textContent = file.name;
+    $("fields").innerHTML = "";
+    originals = {};
+    for (const [tag,label] of FIELDS){
+      originals[tag] = getField(tag);
+      const l = document.createElement("label"); l.textContent = label; l.htmlFor = "f_"+tag;
+      const inp = document.createElement(tag==="description" ? "textarea" : "input");
+      inp.id = "f_"+tag; inp.value = originals[tag];
+      $("fields").append(l, inp);
+    }
+    const ser = getSeries();
+    originals.series = ser.s; originals.series_index = ser.i;
+    for (const [id, label, ph, val] of [
+      ["series", "Seria", "np. Wiedźmin", ser.s],
+      ["series_index", "Numer książki w serii", "np. 1 albo 2.5", ser.i]
+    ]){
+      const l = document.createElement("label"); l.textContent = label; l.htmlFor = "f_" + id;
+      const inp = document.createElement("input");
+      inp.id = "f_" + id; inp.value = val; inp.placeholder = ph;
+      $("fields").append(l, inp);
+    }
+    $("editor").style.display = "block";
+  } catch (err) {
+    $("editor").style.display = "none";
+    alert(err.message);
+  }
+}
+
+$("save").onclick = async () => {
+  try {
+    let changed = false;
+    for (const [tag] of FIELDS){
+      const v = $("f_"+tag).value;
+      if (v !== originals[tag] && v.trim() !== ""){ setField(tag, v); originals[tag] = v; changed = true; }
+    }
+    const ns = $("f_series").value.trim(), ni = $("f_series_index").value.trim();
+    if (ns !== originals.series || ni !== originals.series_index){
+      setSeries(ns, ni);
+      originals.series = ns; originals.series_index = ni; changed = true;
+    }
+    if (!changed){ msg("Nic nie zmieniono."); return; }
+    const bytes = new TextEncoder().encode(opfText);
+    opfEntry.data = bytes; opfEntry.method = 0;
+    opfEntry.crc = crc32(bytes); opfEntry.csize = opfEntry.usize = bytes.length;
+    const blob = buildZip(entries);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = srcName.replace(/\.epub$/i,"") + ".epub";
+    document.body.appendChild(a); a.click(); a.remove();
+    msg("Zapisano: " + a.download + " (w folderze Pobrane).", "ok");
+  } catch (err) { msg(err.message, "err"); }
+};
+
+const drop = $("drop"), input = $("file");
+drop.onclick = () => input.click();
+input.onchange = () => input.files[0] && loadFile(input.files[0]);
+["dragenter","dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => e.dataTransfer.files[0] && loadFile(e.dataTransfer.files[0]));
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => e.preventDefault());
+</script>
+</body>
+</html>
