@@ -20,7 +20,7 @@ Przeciągasz plik `.epub` do okna, poprawiasz dane i klikasz **Zapisz**. Wszystk
 2. Otwórz go dwukrotnym kliknięciem (w Safari, Chrome lub Firefoksie).
 3. Przeciągnij plik `.epub` na ramkę albo kliknij ją i wybierz plik.
 4. Zmień dane i kliknij **Zapisz**.
-5. Przeglądarka pobierze plik `nazwa_edytowany.epub`. Oryginał pozostaje bez zmian.
+5. Przeglądarka pobierze plik. Oryginał pozostaje bez zmian.
 
 ## Seria
 
